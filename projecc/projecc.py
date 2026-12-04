@@ -1491,7 +1491,8 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
         array shaped ``(n_dates, Ntrials)`` plus ``p16``, ``median``, and
         ``p84`` summary arrays shaped ``(n_dates,)``. The ``ra_mas`` and
         ``dec_mas`` entries are coordinate sample arrays shaped
-        ``(n_dates, Ntrials)``.
+        ``(n_dates, Ntrials)``. ``phase_angle_deg`` contains phase-angle
+        samples with the same shape.
 
     Raises:
         ValueError: If ``dates`` is not one-dimensional or contains no dates
@@ -1509,18 +1510,21 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
     angle_samples = []
     ra_samples = []
     dec_samples = []
+    phase_samples = []
     for i,date in enumerate(dates):
         points = OrbitSim(planet, date, Ntrials=Ntrials)
         separation_samples.append(points.sep_mas)
         angle_samples.append(np.mod(points.pa_deg, 360.0))
         ra_samples.append(points.ra_mas)
         dec_samples.append(points.dec_mas)
+        phase_samples.append(points.phases)
         update_progress(i+1,len(dates))
 
     separation_samples = np.asarray(separation_samples)
     angle_samples = np.asarray(angle_samples)
     ra_samples = np.asarray(ra_samples)
     dec_samples = np.asarray(dec_samples)
+    phase_samples = np.asarray(phase_samples)
     separation_percentiles = np.percentile(
         separation_samples, [16, 50, 84], axis=1
     )
@@ -1550,6 +1554,7 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
         },
         "ra_mas": ra_samples,
         "dec_mas": dec_samples,
+        "phase_angle_deg": phase_samples,
     }
 
 
