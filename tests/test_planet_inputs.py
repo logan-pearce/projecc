@@ -1,0 +1,79 @@
+import unittest
+
+import numpy as np
+from astropy.time import Time
+
+from projecc.projecc import Planet
+
+
+class ArrayLikeColumn:
+    def __init__(self, values):
+        self.values = values
+
+    def __array__(self, dtype=None, copy=None):
+        return np.asarray(self.values, dtype=dtype)
+
+
+class PlanetInputTests(unittest.TestCase):
+    def test_tuple_parameters_initialize_as_gaussian_inputs(self):
+        planet = Planet(
+            (5.0, 0.1),
+            (0.2, 0.01),
+            (np.pi / 3, 0.01),
+            (np.pi / 2, 0.02),
+            (0.0, 0.01),
+            (3650.0, 10.0),
+            (2459000.0, 2.0),
+            (10.0, 1.0),
+            (1.0, 0.1),
+            (10.0, 0.1),
+            angle_units="rad",
+        )
+
+        self.assertEqual(planet.t0_unit, "decimalyear")
+        self.assertAlmostEqual(planet.inc[0], 60.0)
+        self.assertAlmostEqual(
+            planet.t0[0], Time(2459000.0, format="jd").decimalyear
+        )
+        self.assertTrue(np.isfinite(planet.date_of_max_elongation).all())
+
+    def test_numpy_arrays_initialize_as_sample_inputs(self):
+        planet = Planet(
+            np.linspace(4.9, 5.1, 20),
+            np.linspace(0.19, 0.21, 20),
+            60.0,
+            np.linspace(89.0, 91.0, 20),
+            np.linspace(-1.0, 1.0, 20),
+            np.linspace(3640.0, 3660.0, 20),
+            np.linspace(2458990.0, 2459010.0, 20),
+            np.linspace(9.0, 11.0, 20),
+            np.linspace(0.9, 1.1, 20),
+            np.linspace(9.9, 10.1, 20),
+        )
+
+        self.assertEqual(planet.t0_unit, "decimalyear")
+        self.assertEqual(planet.t0.shape, (20,))
+        self.assertTrue(np.isfinite(planet.date_of_max_elongation).all())
+
+    def test_array_like_columns_are_converted_to_numpy_arrays(self):
+        values = (
+            np.linspace(4.9, 5.1, 20),
+            np.linspace(0.19, 0.21, 20),
+            np.linspace(50.0, 70.0, 20),
+            np.linspace(89.0, 91.0, 20),
+            np.linspace(-1.0, 1.0, 20),
+            np.linspace(3640.0, 3660.0, 20),
+            np.linspace(2458990.0, 2459010.0, 20),
+            np.linspace(9.0, 11.0, 20),
+            np.linspace(0.9, 1.1, 20),
+            np.linspace(9.9, 10.1, 20),
+        )
+        planet = Planet(*(ArrayLikeColumn(value) for value in values))
+
+        for name in ("sma", "ecc", "inc", "argp", "lan", "period", "Mp", "Mstar", "parallax"):
+            self.assertIsInstance(getattr(planet, name), np.ndarray)
+        self.assertIsInstance(planet.t0, np.ndarray)
+
+
+if __name__ == "__main__":
+    unittest.main()
