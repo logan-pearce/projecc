@@ -19,6 +19,11 @@ On the package index: <a href="https://pypi.org/project/projecc/">projecc</a>
 See the [Using Projecc notebook](notebooks/UsingProjecc.ipynb) for descriptions, definitions, and examples.
 
 ## Change log
+#### Dec 7, 2026:
+2.0.0 :
+    - Added ability to input full posterior arrays for orbital parameters into Planet and OrbitSim
+    - Added function for computing separation, position angle, and contrast over a range of dates incorportating full posteriors and propoagating errors
+    - Updated eccentricity anomaly solver to operate on vectors
 
 #### Jul 7, 2025:
 1.1.9 Added edge-on orbits to orbit sim

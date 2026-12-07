@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "projecc"
-version = "1.1.9"
+version = "2.0.0"
 description = "A small simple package for projecting orbital elements onto sky plane and vice versa"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -16,6 +16,7 @@ dependencies = [
   "numpy",
   "astropy",
   "astroquery",
+  "pandas"
 ]
 urls = { Homepage = "https://github.com/logan-pearce/projecc" }
 
