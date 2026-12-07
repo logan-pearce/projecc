@@ -252,42 +252,83 @@ def NRSolve(f, M0, e, h):
     return nextE
 
 def DanbySolve(f, M0, e, h, maxnum=50):
-    ''' Newton-Raphson solver for eccentricity anomaly based on "Danby" method in 
-        Wisdom textbook
-    Inputs: 
-        f (function): function to solve (transcendental ecc. anomaly function)
-        M0 (float): mean anomaly
-        e (float): eccentricity
-        h (float): termination criteria for solver
-        maxnum (int): if it takes more than maxnum iterations,
-            use the Mikkola solver instead.
-    Returns: nextE (float): converged solution for eccentric anomaly
-        Written by Logan Pearce, 2020
-    '''
+    """Solve Kepler's equation using vectorized Danby iterations.
+
+    The inputs are broadcast together and all active elements are updated
+    simultaneously. Elements that have not converged after ``maxnum``
+    iterations use the Mikkola solver.
+
+    Args:
+        f (callable): Kepler-equation residual function that accepts arrays.
+        M0 (float or array-like): Mean anomaly in radians.
+        e (float or array-like): Orbital eccentricity.
+        h (float): Convergence tolerance for the eccentric-anomaly update.
+        maxnum (int, optional): Maximum Danby iterations before falling back to
+            Mikkola's solver. Defaults to 50.
+
+    Returns:
+        float or numpy.ndarray: Eccentric anomaly. Returns a float when both
+        inputs are scalar; otherwise returns an array with their broadcast
+        shape.
+    """
     import numpy as np
-    from projecc import EccentricityAnomaly
-    #f = EccentricityAnomaly
-    k = 0.85
-    E0 = M0 + np.sign(np.sin(M0))*k*e
-    lastE = E0
-    nextE = lastE + 10* h 
-    number=0
-    delta_D = 1
-    while (delta_D > h) and number < maxnum+1: 
-        fx = f(nextE,e,M0) 
-        fp = (1.-e*np.cos(lastE)) 
-        fpp = e*np.sin(lastE)
-        fppp = e*np.cos(lastE)
-        lastE = nextE
-        delta_N = -fx / fp
-        delta_H = -fx / (fp + 0.5*fpp*delta_N)
-        delta_D = -fx / (fp + 0.5*fpp*delta_H + (1./6)*fppp*delta_H**2)
-        nextE = lastE + delta_D
-        number=number+1
-        if number >= maxnum:
-            from projecc import mikkola_solve
-            nextE = mikkola_solve(M0,e)
-    return nextE
+    mean_anomaly, eccentricity = np.broadcast_arrays(
+        np.asarray(M0, dtype=float), np.asarray(e, dtype=float)
+    )
+    scalar_input = mean_anomaly.ndim == 0
+    output_shape = mean_anomaly.shape
+    mean_anomaly = mean_anomaly.reshape(-1)
+    eccentricity = eccentricity.reshape(-1)
+
+    eccentric_anomaly = (
+        mean_anomaly
+        + np.sign(np.sin(mean_anomaly)) * 0.85 * eccentricity
+    )
+    previous_anomaly = eccentric_anomaly.copy()
+    eccentric_anomaly = previous_anomaly + 10 * h
+    converged = np.zeros(mean_anomaly.shape, dtype=bool)
+
+    for _ in range(maxnum):
+        active = ~converged
+        if not np.any(active):
+            break
+
+        current_anomaly = eccentric_anomaly[active]
+        previous = previous_anomaly[active]
+        active_eccentricity = eccentricity[active]
+        active_mean_anomaly = mean_anomaly[active]
+        residual = f(
+            current_anomaly, active_eccentricity, active_mean_anomaly
+        )
+        first_derivative = 1.0 - active_eccentricity * np.cos(previous)
+        second_derivative = active_eccentricity * np.sin(previous)
+        third_derivative = active_eccentricity * np.cos(previous)
+
+        delta_newton = -residual / first_derivative
+        delta_halley = -residual / (
+            first_derivative + 0.5 * second_derivative * delta_newton
+        )
+        delta_danby = -residual / (
+            first_derivative
+            + 0.5 * second_derivative * delta_halley
+            + (1.0 / 6.0) * third_derivative * delta_halley**2
+        )
+
+        previous_anomaly[active] = current_anomaly
+        eccentric_anomaly[active] = current_anomaly + delta_danby
+        converged[active] = (
+            np.isfinite(delta_danby) & (np.abs(delta_danby) <= h)
+        )
+
+    unconverged = ~converged
+    if np.any(unconverged):
+        eccentric_anomaly[unconverged] = MikkolaSolve(
+            mean_anomaly[unconverged], eccentricity[unconverged]
+        )
+
+    if scalar_input:
+        return float(eccentric_anomaly[0])
+    return eccentric_anomaly.reshape(output_shape)
 
 def MikkolaSolve(M,e):
     ''' Analytic solver for eccentricity anomaly from Mikkola 1987. Most efficient
@@ -930,6 +971,99 @@ def GetOrbitPlaneOfOrbit(sma,ecc,meananom):
         
     return x,y,z
 
+def GetOrbitPlaneOfOrbit_at_single_moment(sma,ecc,meananom):
+    """Compute orbital-plane positions at one or more mean anomalies.
+
+    Inputs may be scalars or broadcast-compatible arrays. The eccentric
+    anomaly is solved independently for each set of orbital parameters.
+
+    Args:
+        sma (astropy.units.Quantity or array-like): Semi-major axis. Quantity
+            units, if provided, are preserved in the returned coordinates.
+        ecc (float or array-like): Orbital eccentricity.
+        meananom (float or array-like): Mean anomaly in radians.
+
+    Returns:
+        tuple: ``(x, y)`` positions in the orbital plane. Each result has the
+        broadcast shape of the inputs.
+    """
+    import numpy as np
+    import astropy.units as u
+
+    sma_unit = sma.unit if isinstance(sma, u.Quantity) else None
+    sma_values = sma.value if isinstance(sma, u.Quantity) else sma
+    sma_values, ecc_values, meananom_values = np.broadcast_arrays(
+        np.asarray(sma_values, dtype=float),
+        np.asarray(ecc, dtype=float),
+        np.asarray(meananom, dtype=float),
+    )
+
+    eccentric_anomaly =  DanbySolve(
+        EccentricityAnomaly, meananom_values, ecc_values, 0.001
+    )
+
+    x = sma_values * (np.cos(eccentric_anomaly) - ecc_values)
+    y = sma_values * np.sqrt(1 - ecc_values**2) * np.sin(eccentric_anomaly)
+    if sma_unit is not None:
+        x = x * sma_unit
+        y = y * sma_unit
+
+    return x,y
+
+def PlanetMass2Radius(M):
+    """Estimate a planet or brown dwarf's radius from its mass.
+
+    Uses the theoretical mass-radius relation published in Pearce et al. 2025.
+
+    Args:
+        M (float, array-like, or astropy.units.Quantity): One or more
+            nonnegative masses in Earth masses. Quantities are converted to
+            Earth masses before applying the relation.
+
+    Returns:
+        float or numpy.ndarray: Estimated radius or radii in Earth radii.
+            Scalar inputs return a float; array inputs preserve their shape.
+
+    Raises:
+        ValueError: If any mass is negative or non-finite.
+
+    References:
+        https://jaredmales.github.io/mxlib-doc/group__planets.html#ga4b350ecfdeaca1bedb897db770b09789
+    """
+    if isinstance(M, u.Quantity):
+        M = M.to_value(u.Mearth)
+
+    masses = np.asarray(M, dtype=float)
+    scalar_input = masses.ndim == 0
+    masses = np.atleast_1d(masses)
+    if not np.isfinite(masses).all():
+        raise ValueError("Mass values must be finite.")
+    if np.any(masses < 0):
+        raise ValueError("Mass values must be nonnegative.")
+
+    radii = np.empty(masses.shape, dtype=float)
+
+    mask = masses < 4.1
+    radii[mask] = masses[mask] ** (1 / 3)
+
+    mask = (masses >= 4.1) & (masses < 15.84)
+    radii[mask] = 0.62 * masses[mask] ** 0.67
+
+    mask = (masses >= 15.84) & (masses < 3591.1)
+    log_mass = np.log10(masses[mask])
+    coefficients = [14.0211, -44.8414, 53.6554, -25.3289, 5.4920, -0.4586]
+    polynomial = np.zeros_like(log_mass)
+    for power, coefficient in enumerate(coefficients):
+        polynomial += coefficient * log_mass**power
+    radii[mask] = polynomial
+
+    mask = masses >= 3591.1
+    radii[mask] = 32.03 * masses[mask] ** (-1 / 8)
+
+    if scalar_input:
+        return float(radii[0])
+    return radii
+
 def ComputeTeq(StarTeff, StarRad, sep, Ab = 0.3, fprime = 1/4):
     ''' Compute average equilibrium temperature from flux balance, from Seager 2016 Exoplanet Atmospheres eqn 3.9
     https://books.google.com/books?id=XpaYJD7IE20C
@@ -1471,32 +1605,45 @@ class OrbitSim(object):
             phases.append(phase)
         self.phases = phases
 
-def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
-    """Simulate separation and position angle across a range of dates.
+def GetSepPAContrastOverTime(
+    planet, dates, planet_radius, Ntrials=10000, geometric_albedo=0.5
+):
+    """Simulate orbital observables and reflected contrast across dates.
 
     The returned samples retain the Monte Carlo variation from ``OrbitSim``.
     Summary percentiles for position angle are computed after unwrapping each
-    date's samples around their circular mean.
+    date's samples around their circular mean. Reflected contrast is computed
+    with a Lambertian phase function and a constant geometric albedo:
+    ``contrast = geometric_albedo * (planet_radius / separation)**2 * Phi``,
+    where ``Phi(alpha) = (sin(alpha) + (pi - alpha) * cos(alpha)) / pi`` and
+    ``alpha`` is the phase angle in radians.
 
     Args:
         planet (Planet): Planet model to simulate.
         dates (array-like): Observation dates in decimal years. Input order is
             preserved; a scalar date is also accepted.
+        planet_radius (float, array-like, or astropy.units.Quantity): Planet
+            radius in Earth radii. A scalar is broadcast to all trials; an
+            array must contain exactly ``Ntrials`` radii. Astropy quantities
+            are converted to Earth radii.
         Ntrials (int, optional): Number of Monte Carlo samples per date.
             Defaults to 10000.
+        geometric_albedo (float, optional): Constant geometric albedo used
+            for all samples. Must be finite and nonnegative. Defaults to 0.5.
 
     Returns:
         dict: Results containing the date array and nested ``separation_mas``
         and ``position_angle_deg`` dictionaries. Each contains a ``samples``
         array shaped ``(n_dates, Ntrials)`` plus ``p16``, ``median``, and
-        ``p84`` summary arrays shaped ``(n_dates,)``. The ``ra_mas`` and
-        ``dec_mas`` entries are coordinate sample arrays shaped
-        ``(n_dates, Ntrials)``. ``phase_angle_deg`` contains phase-angle
-        samples with the same shape.
+        ``p84`` summary arrays shaped ``(n_dates,)``. The ``ra_mas``,
+        ``dec_mas``, ``phase_angle_deg``, and ``reflected_contrast`` entries
+        have the same structure: ``samples`` arrays shaped
+        ``(n_dates, Ntrials)`` and percentile summaries shaped ``(n_dates,)``.
 
     Raises:
         ValueError: If ``dates`` is not one-dimensional or contains no dates
-            or non-finite values.
+            or non-finite values, if the radius is invalid or does not match
+            ``Ntrials``, or if the geometric albedo is negative or non-finite.
     """
     dates = np.asarray(dates, dtype=float)
     if dates.ndim == 0:
@@ -1506,11 +1653,30 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
     if dates.size == 0 or not np.isfinite(dates).all():
         raise ValueError("dates must contain at least one finite date.")
 
+    if isinstance(planet_radius, u.Quantity):
+        radius_earth = np.asarray(
+            planet_radius.to_value(u.R_earth), dtype=float
+        )
+    else:
+        radius_earth = np.asarray(planet_radius, dtype=float)
+    if radius_earth.ndim > 1:
+        raise ValueError("planet_radius must be a scalar or one-dimensional.")
+    if radius_earth.ndim == 1 and radius_earth.size != Ntrials:
+        raise ValueError("planet_radius array must contain exactly Ntrials values.")
+    if not np.isfinite(radius_earth).all() or np.any(radius_earth < 0):
+        raise ValueError("planet_radius values must be finite and nonnegative.")
+
+    geometric_albedo = float(geometric_albedo)
+    if not np.isfinite(geometric_albedo) or geometric_albedo < 0:
+        raise ValueError("geometric_albedo must be finite and nonnegative.")
+    radius_au = radius_earth * u.R_earth.to(u.AU)
+
     separation_samples = []
     angle_samples = []
     ra_samples = []
     dec_samples = []
     phase_samples = []
+    contrast_samples = []
     for i,date in enumerate(dates):
         points = OrbitSim(planet, date, Ntrials=Ntrials)
         separation_samples.append(points.sep_mas)
@@ -1518,6 +1684,19 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
         ra_samples.append(points.ra_mas)
         dec_samples.append(points.dec_mas)
         phase_samples.append(points.phases)
+        x,y = GetOrbitPlaneOfOrbit_at_single_moment(points.sma*u.au, 
+                                                    points.ecc, points.Meananom)
+        separation_au = np.sqrt(x.value**2+y.value**2)
+        phase_radians = np.deg2rad(points.phases)
+        lambert_phase = (
+            np.sin(phase_radians)
+            + (np.pi - phase_radians) * np.cos(phase_radians)
+        ) / np.pi
+        contrast_samples.append(
+            geometric_albedo
+            * (radius_au / separation_au) ** 2
+            * np.clip(lambert_phase, 0.0, 1.0)
+        )
         update_progress(i+1,len(dates))
 
     separation_samples = np.asarray(separation_samples)
@@ -1525,6 +1704,7 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
     ra_samples = np.asarray(ra_samples)
     dec_samples = np.asarray(dec_samples)
     phase_samples = np.asarray(phase_samples)
+    contrast_samples = np.asarray(contrast_samples)
     separation_percentiles = np.percentile(
         separation_samples, [16, 50, 84], axis=1
     )
@@ -1537,6 +1717,13 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
     angle_offsets = (angle_samples - angle_centers[:, np.newaxis] + 180.0) % 360.0 - 180.0
     angle_percentiles = np.percentile(angle_offsets, [16, 50, 84], axis=1)
     angle_percentiles = (angle_percentiles + angle_centers) % 360.0
+
+    ra_percentiles = np.percentile(ra_samples, [16, 50, 84], axis=1)
+    dec_percentiles = np.percentile(dec_samples, [16, 50, 84], axis=1)
+    phase_percentiles = np.percentile(phase_samples, [16, 50, 84], axis=1)
+    contrast_percentiles = np.percentile(
+        contrast_samples, [16, 50, 84], axis=1
+    )
 
     return {
         "dates": dates,
@@ -1552,9 +1739,30 @@ def GetSepAndPAOverTime(planet, dates, Ntrials=10000):
             "median": angle_percentiles[1],
             "p84": angle_percentiles[2],
         },
-        "ra_mas": ra_samples,
-        "dec_mas": dec_samples,
-        "phase_angle_deg": phase_samples,
+        "ra_mas": {
+            "samples": ra_samples,
+            "p16": ra_percentiles[0],
+            "median": ra_percentiles[1],
+            "p84": ra_percentiles[2],
+        },
+        "dec_mas": {
+            "samples": dec_samples,
+            "p16": dec_percentiles[0],
+            "median": dec_percentiles[1],
+            "p84": dec_percentiles[2],
+        },
+        "phase_angle_deg": {
+            "samples": phase_samples,
+            "p16": phase_percentiles[0],
+            "median": phase_percentiles[1],
+            "p84": phase_percentiles[2],
+        },
+        "reflected_contrast": {
+            "samples": contrast_samples,
+            "p16": contrast_percentiles[0],
+            "median": contrast_percentiles[1],
+            "p84": contrast_percentiles[2],
+        },
     }
 
 
