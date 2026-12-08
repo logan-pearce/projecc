@@ -20,9 +20,9 @@ See the [Using Projecc notebook](notebooks/UsingProjecc.ipynb) for descriptions,
 
 ## Change log
 #### Dec 7, 2026:
-2.0.0 :
-    - Added ability to input full posterior arrays for orbital parameters into Planet and OrbitSim
-    - Added function for computing separation, position angle, and contrast over a range of dates incorportating full posteriors and propoagating errors
+2.0.0 :<br>
+    - Added ability to input full posterior arrays for orbital parameters into Planet and OrbitSim<br>
+    - Added function for computing separation, position angle, and contrast over a range of dates incorportating full posteriors and propoagating errors<br>
     - Updated eccentricity anomaly solver to operate on vectors
 
 #### Jul 7, 2025:
