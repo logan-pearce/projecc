@@ -16,7 +16,7 @@ On the package index: <a href="https://pypi.org/project/projecc/">projecc</a>
 
 ## Tutorials
 
-See the [Using Projecc notebook](notebooks/UsingProjecc.ipynb) for descriptions, definitions, and examples.
+See the <a href="https://github.com/logan-pearce/projecc/blob/main/notebooks/UsingProjecc.ipynb">Using Projecc notebook</a> for descriptions, definitions, and examples.
 
 ## Change log
 #### Dec 7, 2026:
