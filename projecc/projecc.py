@@ -1128,6 +1128,14 @@ def RadToDeg(thing):
 
 
 from astropy.time import Time
+
+
+def _orbit_time_scale(scale):
+    # UTC and UT1 are not uniform dynamical time scales. Convert their
+    # instants, rather than reinterpreting the input coordinates as TDB.
+    return "tdb" if scale in ("utc", "ut1") else scale
+
+
 class Planet(object):
     ''' Class for simulating orbits in the plane of the sky at a specific time given orbital parameters with gaussian errors.
     Parameters may be supplied as tuples of [mean,std] or array-like samples.
@@ -1153,12 +1161,14 @@ class Planet(object):
     def __init__(self, sma, ecc, inc, argp, lan, period, t0, Mp, Mstar, parallax,
                  Mp_is_Mpsini = False,
                  mass_unit = u.Mearth, period_unit = u.d, sma_unit = u.au, t0_unit = 'jd',
-                 angle_units = 'deg', parallax_unit = u.mas):
+                 angle_units = 'deg', parallax_unit = u.mas, t0_scale='utc'):
         """Initialize orbital parameters and calculate maximum elongation.
 
         Tuple parameters are interpreted as ``(mean, standard deviation)``.
         Non-list/tuple array-like parameters are interpreted as samples.
-        ``t0`` sample values and tuple means are converted to decimal years.
+        Numeric epochs use ``t0_unit`` and ``t0_scale``. An Astropy Time
+        retains its own scale. ``t0`` remains available in decimal years
+        for display, but propagation uses the original Time epochs.
 
         Args:
             sma (tuple or array-like): Semi-major axis values in ``sma_unit``.
@@ -1170,9 +1180,9 @@ class Planet(object):
             lan (float, tuple, or array-like): Longitude of ascending
                 node in ``angle_units``; NaN requests a longitude prior.
             period (tuple or array-like): Orbital period in ``period_unit``.
-            t0 (tuple, list, or array-like): Periastron time in ``t0_unit``.
-                A two-value sequence is interpreted as the time and its
-                uncertainty.
+            t0 (Time or numeric inputs): Periastron epochs. A numeric pair
+                (list or tuple) gives the epoch and its standard deviation
+                in the units of ``t0_unit``; a NumPy array contains samples.
             Mp (tuple or array-like): Planet mass, or minimum mass when
                 ``Mp_is_Mpsini`` is True, in ``mass_unit``.
             Mstar (tuple or array-like): Stellar mass in solar masses.
@@ -1191,13 +1201,16 @@ class Planet(object):
                 ``"rad"`` or ``"deg"``. Defaults to ``"deg"``.
             parallax_unit (astropy.units.Unit, optional): Unit for
                 ``parallax``. Defaults to ``u.mas``.
+            t0_scale (str, optional): Scale of numeric periastron epochs
+                and numeric observation dates. Defaults to UTC for
+                compatibility; use "tdb" for a fit reported in TDB.
 
         Returns:
             None.
         """
         inputs = (sma, ecc, inc, argp, lan, period, t0, Mp, Mstar, parallax)
         inputs = tuple(
-            value if isinstance(value, (list, tuple)) or np.isscalar(value)
+            value if isinstance(value, (list, tuple, Time)) or np.isscalar(value)
             else np.asarray(value)
             for value in inputs
         )
@@ -1216,18 +1229,20 @@ class Planet(object):
             self.angle_units = 'deg'
         self.period = period
         self.period_unit = period_unit
-        if isinstance(t0, (list, tuple)) and len(t0) == 2:
-            t01 = Time(t0[0], format=t0_unit)
-            if t0_unit == 'jd':
-                self.t0 = [t01.decimalyear, t0[1]*u.d.to(u.yr)]
-            elif t0_unit == 'mjd':
-                self.t0 = [t01.decimalyear, t0[1]*u.d.to(u.yr)]
-            else:
-                self.t0 = [t01.decimalyear, t0[1]]
-            self.t0_unit = 'decimalyear'
+        self._t0_sigma = None
+        if isinstance(t0, Time):
+            self.t0_epoch = t0.copy()
+            self.t0 = t0.decimalyear
+        elif isinstance(t0, (list, tuple)) and len(t0) == 2:
+            self.t0_epoch = Time(t0[0], format=t0_unit, scale=t0_scale)
+            unit = u.d if t0_unit in ("jd", "mjd") else u.yr
+            self._t0_sigma = t0[1] * unit
+            self.t0 = [self.t0_epoch.decimalyear, self._t0_sigma.to_value(u.yr)]
         else:
-            self.t0 = Time(t0, format=t0_unit).decimalyear
-            self.t0_unit = 'decimalyear'
+            self.t0_epoch = Time(t0, format=t0_unit, scale=t0_scale)
+            self.t0 = self.t0_epoch.decimalyear
+        self.t0_scale = self.t0_epoch.scale
+        self.t0_unit = 'decimalyear'
         self.Mp_is_Mpsini = Mp_is_Mpsini
         if Mp_is_Mpsini:
             self.Mpsini = Mp
@@ -1247,6 +1262,17 @@ class Planet(object):
         self.GetDateOfMaxElongation()
 
 
+    def _sample_periastron(self, Ntrials):
+        # Sample elapsed days from a nearby reference, not fractions of
+        # calendar years (whose lengths differ).
+        epochs = getattr(self.t0_epoch, _orbit_time_scale(self.t0_scale))
+        if self._t0_sigma is not None:
+            offsets = MonteCarloIt([0.0, self._t0_sigma.to_value(u.d)], Ntrials)
+            return epochs + offsets * u.d
+        ref = epochs if epochs.isscalar else epochs[0]
+        offsets = (epochs - ref).to_value(u.d)
+        return ref + _draw_from_kde(offsets, Ntrials) * u.d
+
     def GetDateOfMaxElongation(self, nearest_to = None):
         '''
         Find the date of maximum elongation for the planet given the orbital parameters 
@@ -1262,28 +1288,20 @@ class Planet(object):
             numpy.ndarray or None: Simulated maximum-elongation dates when
             ``nearest_to`` is provided; otherwise, None.
         '''
-        #### propagate the periastron time forward to the one just before the obs date:
-        # number of periastrons since the median t0:
-        if nearest_to:
+        if nearest_to is None:
+            date = Time.now()
+        elif isinstance(nearest_to, Time):
             date = nearest_to
         else:
-            date = Time.now().decimalyear
+            date = Time(nearest_to, format="decimalyear", scale=self.t0_scale)
 
-        self.obstime = date
-        
-        periarray = MakeTrialArray(self.t0, Ntrials = 1000)
-        periodarray = MakeTrialArray(self.period, Ntrials=1000) * self.period_unit.to(u.yr)
-        # nperiastrons = (date - periarray) / periodarray
-        # # starting at the first periastron, generate samples from the KDE of the period distribution:
-        # peri = periarray
-        # # for each periastron:
-        # for i in range(int(np.floor(nperiastrons))):
-        #     # draw periods from the KDE of the period distribution:
-        #     periodarray = MakeTrialArray(self.period, Ntrials = 1000)
-        #     peri = peri + periodarray
-        # self.nearest_peri = peri
-        cycles = np.ceil((date - periarray) / periodarray)
-        self.nearest_peri = periarray + cycles * periodarray
+        self.obstime = getattr(date, self.t0_scale).decimalyear
+        periarray = self._sample_periastron(1000)
+        date = getattr(date, periarray.scale)
+        periodarray = MakeTrialArray(self.period, Ntrials=1000) * self.period_unit
+        cycles = np.ceil((date - periarray).to_value(u.d) / periodarray.to_value(u.d))
+        nearest_peri = periarray + cycles * periodarray
+        self.nearest_peri = getattr(nearest_peri, self.t0_scale).decimalyear
 
         # Using the mean orbit parameter values generate an array of 
         # separations spanning one orbit:
@@ -1347,12 +1365,14 @@ class Planet(object):
         
         # Find where its at largest separation:
         self.ind_of_max_elongation = np.where(seps1 == max(seps1))[0]
-        # What fraction on the period is that?
-        self.time_of_max_elongation_days = Orbfrac[self.ind_of_max_elongation] * self.mean_period
-        # add that time to the nearest periastron and that gives the time of max elongation:
-        self.date_of_max_elongation = self.nearest_peri + self.time_of_max_elongation_days*u.d.to(u.yr)
-        self.date_of_max_elongation = np.median(self.date_of_max_elongation)
-        if nearest_to:
+        # Apply the elapsed interval in the same coordinate time scale.
+        interval = Orbfrac[self.ind_of_max_elongation] * self.mean_period * self.period_unit
+        self.time_of_max_elongation_days = interval.to_value(u.d)
+        max_elongation = nearest_peri + interval
+        self.date_of_max_elongation = np.median(
+            getattr(max_elongation, self.t0_scale).decimalyear
+        )
+        if nearest_to is not None:
             return self.date_of_max_elongation
 
 
@@ -1411,179 +1431,232 @@ def _draw_from_kde(array, Ntrials):
         return np.full(Ntrials, samples[0])
     return KDEPrior(samples, num_samples=Ntrials)[0].resample(Ntrials)[0]
 
-class OrbitSim(object):
-    def __init__(self, planet, date,
-                 Ntrials = 10000, limit_inc_lt90 = True):
-        """Simulate orbital positions for a planet at a specified date.
+class OrbitDraws:
+    """Aligned orbital draws, one complete orbit per row.
 
-        Tuple parameters are sampled from Gaussian distributions, while
-        sample-array parameters are sampled from kernel density estimates.
+    Use this explicitly for correlated fitted samples. Supply matching
+    one-dimensional columns (scalars broadcast): ``sma`` in AU, ``inc``,
+    ``argp`` and ``lan`` in degrees, ``Mstar`` in solar masses, true
+    ``Mp`` in Earth masses, and ``distance`` in parsecs. ``period``
+    accepts a time Quantity or numeric years. ``t_peri`` is an Astropy
+    Time in the fit's time scale; it must be a periastron epoch, not
+    a transit epoch. Optional ``planet_radius`` is in Earth radii or a
+    length Quantity, and is kept paired with the other columns.
+    Numeric observation dates use ``date_scale`` (defaults to the
+    scale of ``t_peri``); explicit Time inputs retain their instants.
+    """
 
-        Args:
-            planet (Planet): Planet parameters used to generate the orbit.
-            date (float): Observation date in decimal years.
-            Ntrials (int, optional): Number of parameter samples to generate.
-                Defaults to 100000.
-            limit_inc_lt90 (bool, optional): If True, draw inclinations below
-                90 degrees. Otherwise, draw inclinations on either side of
-                90 degrees. Defaults to True.
+    _columns = ("sma", "ecc", "inc", "argp", "lan", "period", "Mstar",
+                "Mp", "distance", "planet_radius", "Mpsini")
 
-        Attributes:
-            prior (str): Input distribution type, either ``"Gaussian"`` or
-                ``"KDE"``.
-            sma, ecc, inc, argp, lan (numpy.ndarray): Sampled orbital
-                parameters. Angles are in degrees.
-            period (numpy.ndarray): Sampled orbital periods in years.
-            Mstar, Mp, distance (numpy.ndarray): Sampled stellar masses in
-                solar masses, planet masses in Earth masses, and distances in
-                parsecs.
-            t0, nearest_peri, deltaT (numpy.ndarray): Periastron dates and
-                elapsed times in decimal years.
-            Nperiods, Meananom (numpy.ndarray): Elapsed orbital cycles and
-                mean anomalies in radians.
-            kep (astropy.units.Quantity): Kepler's constant for each sample.
-            pos, vel, acc (astropy.units.Quantity): Sampled position, velocity,
-                and acceleration vectors.
-            ra_mas, dec_mas, sep_mas, pa_deg, phases (numpy.ndarray): Sky-plane
-                coordinates and viewing phases for each sample.
+    def __init__(self, *, sma, ecc, inc, argp, lan, period, t_peri, Mstar,
+                 Mp, distance, planet_radius=None, Mpsini=None, prior="joint",
+                 date_scale=None):
+        if not isinstance(t_peri, Time) or t_peri.ndim > 1:
+            raise ValueError("t_peri must be a scalar or one-dimensional astropy Time.")
+        if isinstance(period, u.Quantity):
+            period = period.to_value(u.yr)
+        if isinstance(planet_radius, u.Quantity):
+            planet_radius = planet_radius.to_value(u.R_earth)
+        values = locals()
+        columns = {
+            name: np.asarray(values[name], dtype=float)
+            for name in self._columns if values[name] is not None
+        }
+        n = max([t_peri.size] + [v.size for v in columns.values()])
+        if n == 0 or any(
+            v.ndim > 1 or (v.ndim == 1 and v.size != n)
+            or not np.isfinite(v).all() for v in columns.values()
+        ) or (t_peri.ndim == 1 and t_peri.size != n):
+            raise ValueError("Orbit draw columns must be finite and have the same length.")
+        if np.any(columns["period"] <= 0):
+            raise ValueError("Orbital periods must be positive.")
+        if not np.isfinite(t_peri.jd).all():
+            raise ValueError("Periastron times must be finite.")
+        self.t_peri = (t_peri.copy() if t_peri.ndim
+                       else t_peri.reshape(1)[np.zeros(n, dtype=int)])
+        self.prior = prior
+        self.date_scale = t_peri.scale if date_scale is None else date_scale
+        for name in self._columns:
+            value = columns.get(name)
+            setattr(self, name, None if value is None else np.broadcast_to(value, (n,)).copy())
 
-        Returns:
-            None.
-        """
-        # determine length of input values:
-        if type(planet.sma) == tuple:
-            self.prior = 'Gaussian'
-        else:
-            self.prior = 'KDE'
+    def __len__(self):
+        return self.period.size
 
-        ### If provided input values are tuples, draw from Gaussian distributions:
-        if self.prior == 'Gaussian':
-            self.sma = MonteCarloIt(planet.sma, N = Ntrials)
-            self.ecc = MonteCarloIt(planet.ecc, N = Ntrials)
-            self.argp = MonteCarloIt(planet.argp, N = Ntrials)
-            self.period = MonteCarloIt([planet.period[0]*planet.period_unit.to(u.yr),
-                                        planet.period[1]*planet.period_unit.to(u.yr)],
-                                        N = Ntrials)
-            self.Mstar = MonteCarloIt(planet.Mstar, N = Ntrials)
-            self.distance = MonteCarloIt(planet.distance, N = Ntrials)
-            t01 = Time(planet.t0[0], format=planet.t0_unit)
-            if planet.t0_unit == 'jd':
-                planet.t0[1] = planet.t0[1]*u.d.to(u.yr)
-            self.t0 = MonteCarloIt([t01.decimalyear, planet.t0[1]], N = Ntrials)
-            try:
-                # if inc = nan
-                if np.isnan(planet.inc):
-                    # draw inc from cos(i) uniform dist:
-                    if limit_inc_lt90:
-                        cosi = np.random.uniform(0.0,0.985, Ntrials)
-                    else:
-                        cosi = np.random.uniform(-0.985,0.985,Ntrials)
-                    self.inc = np.degrees(np.arccos(cosi))
-                # if inc is single value:
-                elif type(planet.inc) == int or type(planet.inc) == float:
-                    # just make an array at that value
-                    self.inc = np.array([planet.inc]*Ntrials)
-                # if inc is a tuple:
-                elif type(planet.inc) == list:
-                    # draw from a normal distribution
-                    self.inc = MonteCarloIt(planet.inc, N = Ntrials)
-            except ValueError:
-                self.inc = MonteCarloIt(planet.inc, N = Ntrials)
-            
-            # if the planet mass entered is an Msini:
-            if planet.Mp_is_Mpsini:
-                # draw from normal distribution:
-                self.Mpsini = MonteCarloIt(planet.Mpsini, N = Ntrials)
-                # and divide by sin(i)
-                self.Mp = self.Mpsini / np.sin(np.radians(self.inc))
-            else:
-                # otherwise draw from normal distribiton:
-                self.Mp = MonteCarloIt(planet.Mp, N = Ntrials)
-            self.Mp = self.Mp * planet.mass_unit.to(u.Mearth)
+    def take(self, indices):
+        """Select or resample rows, keeping every column paired."""
+        indices = np.atleast_1d(indices)
+        columns = {name: getattr(self, name)[indices]
+                   for name in self._columns if getattr(self, name) is not None}
+        return type(self)(t_peri=self.t_peri[indices], prior=self.prior,
+                          date_scale=self.date_scale, **columns)
 
-            try:
-                if np.isnan(planet.lan):
-                    self.lan = np.random.uniform(size = Ntrials) * 360
-                elif type(planet.lan) == int or type(planet.lan) == float:
-                    self.lan = np.array([planet.lan]*Ntrials)
-            except ValueError:
-                self.lan = MonteCarloIt(planet.lan, N = Ntrials)
 
-        ### If provided input values are arrays, draw from KDE distributions:
+def draw_orbits(planet, Ntrials=10000, limit_inc_lt90=True):
+    """Draw independent Gaussian or marginal KDE inputs from a Planet once.
 
-        if self.prior == 'KDE':
-            self.sma = _draw_from_kde(planet.sma, Ntrials)
-            self.ecc = _draw_from_kde(planet.ecc, Ntrials)
-            self.argp = _draw_from_kde(planet.argp, Ntrials)
-            self.period = _draw_from_kde(planet.period, Ntrials)
-            self.period = self.period * planet.period_unit.to(u.yr)
-            self.Mstar = _draw_from_kde(planet.Mstar, Ntrials)
-            self.distance = _draw_from_kde(planet.distance, Ntrials)
-            t01 = Time(planet.t0, format=planet.t0_unit)
-            self.t0 = _draw_from_kde(t01.decimalyear, Ntrials)
+    For fitted joint samples, construct an OrbitDraws instead; equal-length
+    input arrays on a Planet still represent independent KDE inputs.
+    """
+    from types import SimpleNamespace
 
-            ## inc:
-            try:
-                # if inc = nan
-                if np.isnan(planet.inc):
-                    # draw inc from cos(i) uniform dist:
-                    if limit_inc_lt90:
-                        cosi = np.random.uniform(0.0,0.985, Ntrials)
-                    else:
-                        cosi = np.random.uniform(-0.985,0.985,Ntrials)
-                    self.inc = np.degrees(np.arccos(cosi))
-                # if inc is single value:
-                elif type(planet.inc) == int or type(planet.inc) == float:
-                    # just make an array at that value
-                    self.inc = np.array([planet.inc]*Ntrials)
-                # if inc is a tuple:
+    draws = SimpleNamespace()
+    # determine length of input values:
+    if type(planet.sma) == tuple:
+        draws.prior = 'Gaussian'
+    else:
+        draws.prior = 'KDE'
+
+    ### If provided input values are tuples, draw from Gaussian distributions:
+    if draws.prior == 'Gaussian':
+        draws.sma = MonteCarloIt(planet.sma, N = Ntrials)
+        draws.ecc = MonteCarloIt(planet.ecc, N = Ntrials)
+        draws.argp = MonteCarloIt(planet.argp, N = Ntrials)
+        draws.period = MonteCarloIt([planet.period[0]*planet.period_unit.to(u.yr),
+                                    planet.period[1]*planet.period_unit.to(u.yr)],
+                                    N = Ntrials)
+        draws.Mstar = MonteCarloIt(planet.Mstar, N = Ntrials)
+        draws.distance = MonteCarloIt(planet.distance, N = Ntrials)
+        try:
+            # if inc = nan
+            if np.isnan(planet.inc):
+                # draw inc from cos(i) uniform dist:
+                if limit_inc_lt90:
+                    cosi = np.random.uniform(0.0,0.985, Ntrials)
                 else:
-                    # draw from KDE
-                    self.inc = _draw_from_kde(planet.inc, Ntrials)
-            except ValueError:
-                self.inc = _draw_from_kde(planet.inc, Ntrials)
-            ## mass:
-            # if the planet mass entered is an Msini:
-            if planet.Mp_is_Mpsini:
-                # draw from KDE:
-                self.Mpsini = _draw_from_kde(planet.Mpsini, Ntrials)
-                # and divide by sin(i)
-                self.Mp = self.Mpsini / np.sin(np.radians(self.inc))
+                    cosi = np.random.uniform(-0.985,0.985,Ntrials)
+                draws.inc = np.degrees(np.arccos(cosi))
+            # if inc is single value:
+            elif type(planet.inc) == int or type(planet.inc) == float:
+                # just make an array at that value
+                draws.inc = np.array([planet.inc]*Ntrials)
+            # if inc is a tuple:
+            elif type(planet.inc) == list:
+                # draw from a normal distribution
+                draws.inc = MonteCarloIt(planet.inc, N = Ntrials)
+        except ValueError:
+            draws.inc = MonteCarloIt(planet.inc, N = Ntrials)
+
+        # if the planet mass entered is an Msini:
+        if planet.Mp_is_Mpsini:
+            # draw from normal distribution:
+            draws.Mpsini = MonteCarloIt(planet.Mpsini, N = Ntrials)
+            # and divide by sin(i)
+            draws.Mp = draws.Mpsini / np.sin(np.radians(draws.inc))
+        else:
+            # otherwise draw from normal distribiton:
+            draws.Mp = MonteCarloIt(planet.Mp, N = Ntrials)
+        draws.Mp = draws.Mp * planet.mass_unit.to(u.Mearth)
+
+        try:
+            if np.isnan(planet.lan):
+                draws.lan = np.random.uniform(size = Ntrials) * 360
+            elif type(planet.lan) == int or type(planet.lan) == float:
+                draws.lan = np.array([planet.lan]*Ntrials)
+        except ValueError:
+            draws.lan = MonteCarloIt(planet.lan, N = Ntrials)
+
+    ### If provided input values are arrays, draw from KDE distributions:
+
+    if draws.prior == 'KDE':
+        draws.sma = _draw_from_kde(planet.sma, Ntrials)
+        draws.ecc = _draw_from_kde(planet.ecc, Ntrials)
+        draws.argp = _draw_from_kde(planet.argp, Ntrials)
+        draws.period = _draw_from_kde(planet.period, Ntrials)
+        draws.period = draws.period * planet.period_unit.to(u.yr)
+        draws.Mstar = _draw_from_kde(planet.Mstar, Ntrials)
+        draws.distance = _draw_from_kde(planet.distance, Ntrials)
+
+        ## inc:
+        try:
+            # if inc = nan
+            if np.isnan(planet.inc):
+                # draw inc from cos(i) uniform dist:
+                if limit_inc_lt90:
+                    cosi = np.random.uniform(0.0,0.985, Ntrials)
+                else:
+                    cosi = np.random.uniform(-0.985,0.985,Ntrials)
+                draws.inc = np.degrees(np.arccos(cosi))
+            # if inc is single value:
+            elif type(planet.inc) == int or type(planet.inc) == float:
+                # just make an array at that value
+                draws.inc = np.array([planet.inc]*Ntrials)
+            # if inc is a tuple:
             else:
-                # otherwise draw from KDE:
-                self.Mp = _draw_from_kde(planet.Mp, Ntrials)
-            self.Mp = self.Mp * planet.mass_unit.to(u.Mearth)
-            ## lan:
-            try:
-                if np.isnan(planet.lan):
-                    self.lan = np.random.uniform(size = Ntrials) * 360
-                elif type(planet.lan) == int or type(planet.lan) == float:
-                    self.lan = np.array([planet.lan]*Ntrials)
-            except ValueError:
-                self.lan = _draw_from_kde(planet.lan, Ntrials)
+                # draw from KDE
+                draws.inc = _draw_from_kde(planet.inc, Ntrials)
+        except ValueError:
+            draws.inc = _draw_from_kde(planet.inc, Ntrials)
+        ## mass:
+        # if the planet mass entered is an Msini:
+        if planet.Mp_is_Mpsini:
+            # draw from KDE:
+            draws.Mpsini = _draw_from_kde(planet.Mpsini, Ntrials)
+            # and divide by sin(i)
+            draws.Mp = draws.Mpsini / np.sin(np.radians(draws.inc))
+        else:
+            # otherwise draw from KDE:
+            draws.Mp = _draw_from_kde(planet.Mp, Ntrials)
+        draws.Mp = draws.Mp * planet.mass_unit.to(u.Mearth)
+        ## lan:
+        try:
+            if np.isnan(planet.lan):
+                draws.lan = np.random.uniform(size = Ntrials) * 360
+            elif type(planet.lan) == int or type(planet.lan) == float:
+                draws.lan = np.array([planet.lan]*Ntrials)
+        except ValueError:
+            draws.lan = _draw_from_kde(planet.lan, Ntrials)
 
-        #### propagate the periastron time forward to the one just before the obs date:
-        # number of periastrons since the median t0:
-        nperiastrons = (date - np.median(self.t0)) / np.median(self.period)
-        # starting at the first periastron, generate samples from the KDE of the period distribution:
-        peri = _draw_from_kde(self.t0, Ntrials)
-        # for each periastron:
-        for i in range(int(np.floor(nperiastrons))):
-            # draw periods from the KDE of the period distribution:
-            period = _draw_from_kde(self.period, Ntrials)
-            # add to periastron to get the next periastron:
-            peri = peri + period
-        nearest_peri = peri
-        self.nearest_peri = nearest_peri
+    t_peri = planet._sample_periastron(Ntrials)
+    columns = {name: getattr(draws, name) for name in OrbitDraws._columns
+               if hasattr(draws, name)}
+    return OrbitDraws(t_peri=t_peri, prior=draws.prior,
+                      date_scale=planet.t0_scale, **columns)
 
-        # compute amount of time from periastron to obsdate:
-        deltaT = (date - nearest_peri) # in decimalyear
-        self.deltaT = deltaT
-        # How many periods is that?
-        Nperiods = deltaT / self.period
-        self.Nperiods = Nperiods
-        #Mean anomaly is Nperiods time 2pi:
-        self.Meananom = (Nperiods % 1) * 2*np.pi
+
+class OrbitSim:
+    """Project a Planet's independent draws or an explicit set of orbit rows.
+
+    Numeric dates are decimal years. Use ``from_draws`` with an Astropy Time
+    to specify the observing epoch and time scale explicitly. Positions,
+    velocities, accelerations, RA/Dec offsets, separation, PA and viewing
+    phases retain the existing output attributes. The decimal-year
+    displays ``t0`` and ``nearest_peri`` use ``time_scale``, the
+    continuous scale used for the propagation.
+    """
+
+    def __init__(self, planet, date, Ntrials=10000, limit_inc_lt90=True):
+        self._propagate(draw_orbits(planet, Ntrials, limit_inc_lt90), date)
+
+    @classmethod
+    def from_draws(cls, draws, date):
+        """Project the supplied orbit rows without any resampling."""
+        sim = cls.__new__(cls)
+        sim._propagate(draws, date)
+        return sim
+
+    def _propagate(self, draws, date):
+        if not isinstance(date, Time):
+            date = Time(date, format="decimalyear", scale=draws.date_scale)
+        if not date.isscalar:
+            raise ValueError("OrbitSim requires a single observation time.")
+        for name in ("sma", "ecc", "inc", "argp", "lan", "period", "Mstar",
+                     "Mp", "distance"):
+            setattr(self, name, getattr(draws, name))
+        if draws.Mpsini is not None:
+            self.Mpsini = draws.Mpsini
+        self.prior = draws.prior
+        self.time_scale = _orbit_time_scale(draws.t_peri.scale)
+        t_peri = getattr(draws.t_peri, self.time_scale)
+        date = getattr(date, self.time_scale)
+        self.t0 = t_peri.decimalyear
+        # Work in the fit's uniform scale, using elapsed Julian years.
+        cycles = (date - t_peri).to_value(u.yr) / self.period
+        self.Nperiods = np.remainder(cycles, 1.0)
+        self.deltaT = self.Nperiods * self.period
+        self.nearest_peri = (t_peri + np.floor(cycles) * self.period * u.yr).decimalyear
+        self.Meananom = self.Nperiods * (2 * np.pi)
         # Compute kepler's constant:
         self.kep = KeplersConstant(self.Mstar*u.Msun,self.Mp*u.Mearth)
         # compute position:
@@ -1606,11 +1679,11 @@ class OrbitSim(object):
         self.phases = phases
 
 def GetSepPAContrastOverTime(
-    planet, dates, planet_radius, Ntrials=10000, geometric_albedo=0.5
+    planet, dates, planet_radius=None, Ntrials=10000, geometric_albedo=0.5
 ):
     """Simulate orbital observables and reflected contrast across dates.
 
-    The returned samples retain the Monte Carlo variation from ``OrbitSim``.
+    Each sample column tracks the same orbit at every date.
     Summary percentiles for position angle are computed after unwrapping each
     date's samples around their circular mean. Reflected contrast is computed
     with a Lambertian phase function and a constant geometric albedo:
@@ -1619,15 +1692,18 @@ def GetSepPAContrastOverTime(
     ``alpha`` is the phase angle in radians.
 
     Args:
-        planet (Planet): Planet model to simulate.
-        dates (array-like): Observation dates in decimal years. Input order is
-            preserved; a scalar date is also accepted.
+        planet (Planet or OrbitDraws): Independent input model or aligned
+            joint draws. OrbitDraws uses all supplied rows without resampling.
+        dates (array-like or Time): Numeric dates are decimal years in
+            the model's input scale; Astropy Time can specify another
+            scale and is converted without changing the instant.
+            Input order is preserved; scalars are accepted.
         planet_radius (float, array-like, or astropy.units.Quantity): Planet
             radius in Earth radii. A scalar is broadcast to all trials; an
-            array must contain exactly ``Ntrials`` radii. Astropy quantities
-            are converted to Earth radii.
-        Ntrials (int, optional): Number of Monte Carlo samples per date.
-            Defaults to 10000.
+            array must align with the orbit rows. When omitted, use the
+            radius column on the supplied OrbitDraws.
+        Ntrials (int, optional): Number of independent draws for a Planet,
+            default 10000. Not used when passing OrbitDraws.
         geometric_albedo (float, optional): Constant geometric albedo used
             for all samples. Must be finite and nonnegative. Defaults to 0.5.
 
@@ -1645,7 +1721,9 @@ def GetSepPAContrastOverTime(
             or non-finite values, if the radius is invalid or does not match
             ``Ntrials``, or if the geometric albedo is negative or non-finite.
     """
-    dates = np.asarray(dates, dtype=float)
+    observation_times = dates if isinstance(dates, Time) else None
+    dates = np.asarray(dates.decimalyear if observation_times is not None else dates,
+                       dtype=float)
     if dates.ndim == 0:
         dates = dates.reshape(1)
     if dates.ndim != 1:
@@ -1653,6 +1731,13 @@ def GetSepPAContrastOverTime(
     if dates.size == 0 or not np.isfinite(dates).all():
         raise ValueError("dates must contain at least one finite date.")
 
+    supplied_draws = isinstance(planet, OrbitDraws)
+    if supplied_draws:
+        Ntrials = len(planet)
+        if planet_radius is None:
+            planet_radius = planet.planet_radius
+    if planet_radius is None:
+        raise ValueError("Supply planet_radius or include it in OrbitDraws.")
     if isinstance(planet_radius, u.Quantity):
         radius_earth = np.asarray(
             planet_radius.to_value(u.R_earth), dtype=float
@@ -1677,8 +1762,14 @@ def GetSepPAContrastOverTime(
     dec_samples = []
     phase_samples = []
     contrast_samples = []
-    for i,date in enumerate(dates):
-        points = OrbitSim(planet, date, Ntrials=Ntrials)
+    draws = planet if supplied_draws else draw_orbits(planet, Ntrials)
+    if observation_times is None:
+        date_scale = planet.date_scale if supplied_draws else getattr(planet, "t0_scale", "utc")
+        observation_times = Time(dates, format="decimalyear", scale=date_scale)
+    elif observation_times.isscalar:
+        observation_times = observation_times.reshape(1)
+    for i, date in enumerate(observation_times):
+        points = OrbitSim.from_draws(draws, date)
         separation_samples.append(points.sep_mas)
         angle_samples.append(np.mod(points.pa_deg, 360.0))
         ra_samples.append(points.ra_mas)

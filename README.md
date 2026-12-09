@@ -18,7 +18,10 @@ On the package index: <a href="https://pypi.org/project/projecc/">projecc</a>
 
 See the <a href="https://github.com/logan-pearce/projecc/blob/main/notebooks/UsingProjecc.ipynb">Using Projecc notebook</a> for descriptions, definitions, and examples.
 
+
 ## Change log
+#### Dec 9, 2026:
+2.0.3 Minor bug fix
 
 #### Dec 9, 2026:
 2.0.2 Added contrast colorbar to MakeCloudPlot

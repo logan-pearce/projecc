@@ -2,8 +2,9 @@ import unittest
 
 import numpy as np
 from astropy.time import Time
+import astropy.units as u
 
-from projecc.projecc import Planet
+from projecc.projecc import Planet, draw_orbits
 
 
 class ArrayLikeColumn:
@@ -36,6 +37,17 @@ class PlanetInputTests(unittest.TestCase):
             planet.t0[0], Time(2459000.0, format="jd").decimalyear
         )
         self.assertTrue(np.isfinite(planet.date_of_max_elongation).all())
+
+    def test_mjd_tdb_epoch_is_not_relabelled_as_utc(self):
+        planet = Planet(
+            (5.0, 0), (0.2, 0), 60.0, (90.0, 0), (0.0, 0),
+            (3650.0, 0), (59000.0, 0), (10.0, 0), (1.0, 0), (10.0, 0),
+            t0_unit="mjd", t0_scale="tdb",
+        )
+        t_peri = draw_orbits(planet, 3).t_peri
+        self.assertEqual(t_peri.scale, "tdb")
+        expected = Time(59000.0, format="mjd", scale="tdb")
+        np.testing.assert_allclose((t_peri - expected).to_value(u.s), 0, atol=1e-8)
 
     def test_numpy_arrays_initialize_as_sample_inputs(self):
         planet = Planet(

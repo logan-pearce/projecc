@@ -1,10 +1,14 @@
 import unittest
+import warnings
 from unittest.mock import patch
+
+from astropy.time import Time
+from erfa import ErfaWarning
 
 import numpy as np
 import astropy.units as u
 
-from projecc.projecc import GetSepPAContrastOverTime, Planet
+from projecc.projecc import GetSepPAContrastOverTime, OrbitDraws, OrbitSim, Planet
 import projecc.projecc as projecc_module
 
 
@@ -53,7 +57,10 @@ class SeparationOverTimeTests(unittest.TestCase):
                 self.ecc = np.zeros(4)
                 self.Meananom = np.zeros(4)
 
-        with patch.object(projecc_module, "OrbitSim", FakeOrbitSim):
+        with patch.object(projecc_module, "draw_orbits"), patch.object(
+            projecc_module.OrbitSim, "from_draws",
+            side_effect=lambda draws, date: FakeOrbitSim(None, date, 4),
+        ):
             result = GetSepPAContrastOverTime(
                 object(), 2025.0, planet_radius=1.0, Ntrials=4
             )
@@ -98,7 +105,10 @@ class SeparationOverTimeTests(unittest.TestCase):
             * np.clip(lambert_phase, 0.0, 1.0)
         )
 
-        with patch.object(projecc_module, "OrbitSim", FakeOrbitSim):
+        with patch.object(projecc_module, "draw_orbits"), patch.object(
+            projecc_module.OrbitSim, "from_draws",
+            side_effect=lambda draws, date: FakeOrbitSim(None, date, 4),
+        ):
             result = GetSepPAContrastOverTime(
                 object(), 2025.0, planet_radius=radii, Ntrials=4
             )
@@ -132,6 +142,61 @@ class SeparationOverTimeTests(unittest.TestCase):
             GetSepPAContrastOverTime(
                 object(), 2025.0, planet_radius=[1.0, 2.0], Ntrials=3
             )
+
+
+class JointOrbitDrawTests(unittest.TestCase):
+    def setUp(self):
+        self.epoch = Time(2459000.0, format="jd", scale="tdb")
+        self.draws = OrbitDraws(
+            sma=[1.0, 1.2], ecc=0.1, inc=60, argp=90, lan=15,
+            period=[10, 9] * u.day,
+            t_peri=self.epoch + [0, 1] * u.day,
+            Mstar=1, Mp=10, distance=10, planet_radius=[1, 2] * u.R_earth,
+        )
+
+    def test_joint_period_and_epoch_are_used_rowwise(self):
+        at_day_ten = OrbitSim.from_draws(self.draws, self.epoch + 10 * u.day)
+        np.testing.assert_allclose(np.exp(1j * at_day_ten.Meananom), [1, 1],
+                                   atol=1e-12)
+        before = OrbitSim.from_draws(self.draws, self.epoch - 1 * u.day)
+        np.testing.assert_allclose(before.Meananom / (2 * np.pi), [0.9, 7/9])
+
+    def test_tdb_fit_propagates_the_same_instant_from_utc(self):
+        tdb = self.epoch + 10.25 * u.day
+        direct = OrbitSim.from_draws(self.draws, tdb)
+        from_utc = OrbitSim.from_draws(self.draws, tdb.utc)
+        self.assertEqual(from_utc.time_scale, "tdb")
+        np.testing.assert_allclose(from_utc.Meananom, direct.Meananom,
+                                   rtol=0, atol=1e-12)
+
+    def test_future_tdb_forecast_with_legacy_utc_epochs_has_no_erfa_warning(self):
+        columns = {name: getattr(self.draws, name) for name in self.draws._columns
+                   if getattr(self.draws, name) is not None}
+        utc_draws = OrbitDraws(t_peri=self.draws.t_peri.utc, **columns)
+        dates = Time(np.linspace(2027.5, 2028.5, 100),
+                     format="decimalyear", scale="tdb")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ErfaWarning)
+            results = GetSepPAContrastOverTime(utc_draws, dates)
+        self.assertEqual(results["separation_mas"]["samples"].shape, (100, 2))
+        self.assertTrue(np.isfinite(results["reflected_contrast"]["samples"]).all())
+
+    def test_repeated_dates_return_same_orbits_and_radius_rows(self):
+        dates = self.epoch + [0, 8, 0] * u.day
+        result = GetSepPAContrastOverTime(self.draws, dates)
+        for key in ("separation_mas", "position_angle_deg", "phase_angle_deg",
+                    "reflected_contrast"):
+            values = result[key]["samples"]
+            self.assertEqual(values.shape, (3, 2))
+            np.testing.assert_array_equal(values[0], values[2])
+            self.assertFalse(np.array_equal(values[0], values[1]))
+
+        selected = self.draws.take([1, 1, 0])
+        reordered = GetSepPAContrastOverTime(selected, dates)
+        np.testing.assert_allclose(
+            reordered["reflected_contrast"]["samples"],
+            result["reflected_contrast"]["samples"][:, [1, 1, 0]],
+        )
 
 
 if __name__ == "__main__":
