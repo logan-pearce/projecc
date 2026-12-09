@@ -1766,13 +1766,19 @@ def GetSepPAContrastOverTime(
     }
 
 
-def MakeCloudPlot(points, lim = None, plot_contours = True, figsize = (9,7)):
+def MakeCloudPlot(points, lim = None, plot_contours = True, figsize = (9,7),
+                  colorby = 'phase', geometric_albedo = 0.5, radius = None):
     ''' For an OrbitSim object, make a plot of the array of points at a specific date.
 
     args:
         points [OrbitSim object]: OrbitSim object created from a Planet object
         lim [int]: limit of plot axis in mas
         plot_contours [bool]: if True, plot 1, 2, and 3 sigma contour lines. Default = True
+        colorby [str]: select if you want to color the points by viewing phase or flux contrast. Either
+            enter 'phase' or 'contrast. Default = 'phase
+        geometric_albedo [flt]: if colorby = 'contrast', provide the geometric albedo. Default = 0.5
+        radius [astropy units object]: if colorby = 'contrast', provide the planet radius as 
+            an astropy units object, ex: 1*u.Rjup
 
     Returns:
         matplotlib.figure.Figure: The generated orbit plot.
@@ -1781,7 +1787,31 @@ def MakeCloudPlot(points, lim = None, plot_contours = True, figsize = (9,7)):
     fig,ax = plt.subplots(figsize = figsize)
     plt.scatter(0,0, marker='*',color='orange',s=300, zorder=10)
     linestyles=[':','--','-']
-    pp = ax.scatter(points.ra_mas,points.dec_mas, ls='None', marker='.', alpha = 0.7, c=points.phases, cmap='viridis', s=0.1)
+    if colorby == 'phase':
+        pp = ax.scatter(points.ra_mas,points.dec_mas, ls='None', marker='.', 
+                    alpha = 0.7, 
+                    c=points.phases, cmap='viridis', s=0.1)
+        cbarlabel = 'Viewing Phase [deg]'
+    elif colorby == 'contrast':
+        x,y = GetOrbitPlaneOfOrbit_at_single_moment(points.sma*u.au, 
+                                                    points.ecc, points.Meananom)
+        separation_au = np.sqrt(x.value**2+y.value**2)
+        phase_radians = np.deg2rad(points.phases)
+        lambert_phase = (
+            np.sin(phase_radians)
+            + (np.pi - phase_radians) * np.cos(phase_radians)
+                ) / np.pi
+        radius_au = radius.to_value(u.au)
+        contrast = geometric_albedo * (radius_au / separation_au) ** 2 \
+            * np.clip(lambert_phase, 0.0, 1.0)
+        from matplotlib.colors import LogNorm
+        
+        pp = ax.scatter(points.ra_mas,points.dec_mas, ls='None', marker='.', 
+                            alpha = 0.7, 
+                            c=contrast, cmap='viridis', s=0.1, norm=LogNorm())
+        cbarlabel = 'Planet/Star Flux Contrast'
+        
+        
     if plot_contours:
         H, xbins, ybins, midpoints, clevels = GetHist(points.ra_mas, points.dec_mas, sigmas = [1,2,3])
         contour_data = gaussian_filter(H.T, sigma=2)
@@ -1794,7 +1824,7 @@ def MakeCloudPlot(points, lim = None, plot_contours = True, figsize = (9,7)):
                        linewidths=3, linestyles=linestyles[:len(clevels)],
                        colors=['orange'] * len(clevels))
     cbar = plt.colorbar(pp)
-    cbar.ax.set_ylabel('Viewing Phase [deg]')
+    cbar.ax.set_ylabel(cbarlabel)
     if not lim:
         lim = max(points.sep_mas) + 0.2*max(points.sep_mas)
     #ax.set_aspect('equal')

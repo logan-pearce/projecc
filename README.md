@@ -19,6 +19,13 @@ On the package index: <a href="https://pypi.org/project/projecc/">projecc</a>
 See the <a href="https://github.com/logan-pearce/projecc/blob/main/notebooks/UsingProjecc.ipynb">Using Projecc notebook</a> for descriptions, definitions, and examples.
 
 ## Change log
+
+#### Dec 9, 2026:
+2.0.2 Added contrast colorbar to MakeCloudPlot
+
+#### Dec 8, 2026:
+2.0.1 Minor bug fix
+
 #### Dec 7, 2026:
 2.0.0 :<br>
     - Added ability to input full posterior arrays for orbital parameters into Planet and OrbitSim<br>
