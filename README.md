@@ -20,6 +20,9 @@ See the <a href="https://github.com/logan-pearce/projecc/blob/main/notebooks/Usi
 
 
 ## Change log
+#### Dec 10, 2026:
+2.0.4 Prevent ecc samples from lying outside [0,1)
+
 #### Dec 9, 2026:
 2.0.3 Minor bug fix
 

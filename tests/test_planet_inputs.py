@@ -4,7 +4,12 @@ import numpy as np
 from astropy.time import Time
 import astropy.units as u
 
-from projecc.projecc import Planet, draw_orbits
+from projecc.projecc import (
+    Planet,
+    _draw_from_kde,
+    _draw_truncated_normal,
+    draw_orbits,
+)
 
 
 class ArrayLikeColumn:
@@ -16,6 +21,51 @@ class ArrayLikeColumn:
 
 
 class PlanetInputTests(unittest.TestCase):
+    def test_gaussian_eccentricity_draws_stay_in_elliptical_range(self):
+        planet = Planet(
+            (5.0, 0.1),
+            (0.99, 0.2),
+            60.0,
+            (90.0, 2.0),
+            (0.0, 1.0),
+            (3650.0, 10.0),
+            (2459000.0, 2.0),
+            (10.0, 1.0),
+            (1.0, 0.1),
+            (10.0, 0.1),
+        )
+
+        eccentricities = draw_orbits(planet, 5000).ecc
+
+        self.assertTrue(np.all((eccentricities >= 0.0) & (eccentricities < 1.0)))
+
+    def test_kde_eccentricity_draws_stay_in_elliptical_range(self):
+        eccentricities = np.linspace(0.9, 0.999, 100)
+        planet = Planet(
+            np.linspace(4.9, 5.1, 100),
+            eccentricities,
+            60.0,
+            np.linspace(89.0, 91.0, 100),
+            np.zeros(100),
+            np.linspace(3640.0, 3660.0, 100),
+            np.linspace(2458990.0, 2459010.0, 100),
+            np.linspace(9.0, 11.0, 100),
+            np.linspace(0.9, 1.1, 100),
+            np.linspace(9.9, 10.1, 100),
+        )
+
+        sampled_eccentricities = draw_orbits(planet, 5000).ecc
+
+        self.assertTrue(
+            np.all((sampled_eccentricities >= 0.0) & (sampled_eccentricities < 1.0))
+        )
+
+    def test_fixed_eccentricity_outside_range_is_rejected(self):
+        with self.assertRaises(ValueError):
+            _draw_truncated_normal((1.0, 0.0), 10)
+        with self.assertRaises(ValueError):
+            _draw_from_kde(np.ones(10), 10, bounds=(0.0, 1.0))
+
     def test_tuple_parameters_initialize_as_gaussian_inputs(self):
         planet = Planet(
             (5.0, 0.1),

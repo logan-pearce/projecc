@@ -687,6 +687,33 @@ def MonteCarloIt(thing, N = 10000):
     return out
 
 
+def _draw_truncated_normal(thing, Ntrials, bounds=(0.0, 1.0)):
+    """Draw Gaussian samples conditioned to lie within a half-open interval."""
+    try:
+        mean, sigma = thing[0].value, thing[1].value
+    except AttributeError:
+        mean, sigma = thing
+    mean, sigma = float(mean), float(sigma)
+    lower, upper = bounds
+
+    if not np.isfinite(mean) or not np.isfinite(sigma) or sigma < 0:
+        raise ValueError(
+            "Gaussian mean and standard deviation must be finite, "
+            "with nonnegative standard deviation."
+        )
+    if sigma == 0:
+        if lower <= mean < upper:
+            return np.full(Ntrials, mean)
+        raise ValueError(f"Fixed value {mean} is outside [{lower}, {upper}).")
+
+    from scipy.stats import truncnorm
+
+    upper = np.nextafter(upper, lower)
+    a = (lower - mean) / sigma
+    b = (upper - mean) / sigma
+    return truncnorm.rvs(a, b, loc=mean, scale=sigma, size=Ntrials)
+
+
 def GetPhaseAngle(MeanAnom, ecc, inc, argp):
     ''' Function for returning observed phase angle given orbital elements
     Args:
@@ -1402,22 +1429,24 @@ def KDEPrior(array, num_samples=1000):
 
     return kde, x, density
 
-def _draw_from_kde(array, Ntrials):
+def _draw_from_kde(array, Ntrials, bounds=None):
     """Draw from a one-dimensional sample distribution.
 
     Constant finite samples are repeated directly because a KDE cannot be
-    constructed from a singular covariance matrix.
+    constructed from a singular covariance matrix. Optional bounds condition
+    KDE draws on a half-open interval.
 
     Args:
         array (array-like): One-dimensional numeric samples.
         Ntrials (int): Number of values to draw.
+        bounds (tuple, optional): Inclusive lower and exclusive upper bounds.
 
     Returns:
         numpy.ndarray: Random draws, or repeated values for constant input.
 
     Raises:
         ValueError: If the input is not one-dimensional or contains no finite
-            values.
+            values, or too few bounded values can be drawn.
     """
     samples = np.asarray(array)
     if samples.ndim == 0:
@@ -1427,9 +1456,38 @@ def _draw_from_kde(array, Ntrials):
     samples = samples[np.isfinite(samples)]
     if samples.size == 0:
         raise ValueError("Cannot sample a KDE with no finite input values.")
+    if bounds is not None:
+        lower, upper = bounds
+        if not lower < upper:
+            raise ValueError("KDE lower bound must be less than its upper bound.")
     if samples.size == 1 or np.all(samples == samples[0]):
+        if bounds is not None and not lower <= samples[0] < upper:
+            raise ValueError(
+                f"Constant KDE input {samples[0]} is outside [{lower}, {upper})."
+            )
         return np.full(Ntrials, samples[0])
-    return KDEPrior(samples, num_samples=Ntrials)[0].resample(Ntrials)[0]
+    kde = KDEPrior(samples, num_samples=Ntrials)[0]
+    if bounds is None:
+        return kde.resample(Ntrials)[0]
+
+    draws = np.empty(Ntrials)
+    filled = 0
+    attempts = 0
+    max_attempts = max(10_000, Ntrials * 100)
+    while filled < Ntrials and attempts < max_attempts:
+        batch_size = min(max(2 * (Ntrials - filled), 128), max_attempts - attempts)
+        candidates = kde.resample(batch_size)[0]
+        valid = candidates[(candidates >= lower) & (candidates < upper)]
+        count = min(valid.size, Ntrials - filled)
+        draws[filled:filled + count] = valid[:count]
+        filled += count
+        attempts += batch_size
+
+    if filled < Ntrials:
+        raise ValueError(
+            f"Could not draw {Ntrials} KDE samples within [{lower}, {upper})."
+        )
+    return draws
 
 class OrbitDraws:
     """Aligned orbital draws, one complete orbit per row.
@@ -1498,6 +1556,7 @@ def draw_orbits(planet, Ntrials=10000, limit_inc_lt90=True):
 
     For fitted joint samples, construct an OrbitDraws instead; equal-length
     input arrays on a Planet still represent independent KDE inputs.
+    Eccentricity draws are conditioned to the elliptical-orbit range [0, 1).
     """
     from types import SimpleNamespace
 
@@ -1511,7 +1570,7 @@ def draw_orbits(planet, Ntrials=10000, limit_inc_lt90=True):
     ### If provided input values are tuples, draw from Gaussian distributions:
     if draws.prior == 'Gaussian':
         draws.sma = MonteCarloIt(planet.sma, N = Ntrials)
-        draws.ecc = MonteCarloIt(planet.ecc, N = Ntrials)
+        draws.ecc = _draw_truncated_normal(planet.ecc, Ntrials)
         draws.argp = MonteCarloIt(planet.argp, N = Ntrials)
         draws.period = MonteCarloIt([planet.period[0]*planet.period_unit.to(u.yr),
                                     planet.period[1]*planet.period_unit.to(u.yr)],
@@ -1561,7 +1620,7 @@ def draw_orbits(planet, Ntrials=10000, limit_inc_lt90=True):
 
     if draws.prior == 'KDE':
         draws.sma = _draw_from_kde(planet.sma, Ntrials)
-        draws.ecc = _draw_from_kde(planet.ecc, Ntrials)
+        draws.ecc = _draw_from_kde(planet.ecc, Ntrials, bounds=(0.0, 1.0))
         draws.argp = _draw_from_kde(planet.argp, Ntrials)
         draws.period = _draw_from_kde(planet.period, Ntrials)
         draws.period = draws.period * planet.period_unit.to(u.yr)
